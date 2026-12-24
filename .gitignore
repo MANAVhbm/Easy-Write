@@ -1,7 +1,14 @@
 # Python Virtual Environment
 venv/
+.venv/
 __pycache__/
 
 # Debug images
 debug_snapshot.png
 .env
+
+# Exported ML/ONNX artifacts
+models/
+
+.vscode/
+.dockerignore
