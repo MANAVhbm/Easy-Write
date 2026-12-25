@@ -209,3 +209,29 @@
             .text-btn { font-size: 0; padding: 4px; }
             .text-btn svg { margin: 0 !important; }
         }    
+        /* Keep the sidebar above the top-left menu button and hide the button while open */
+        #sidebar {
+            z-index: 1000;
+        }
+
+        body:has(#sidebar.open) .top-left-corner {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        /* Make the entire page row clickable with a pointer cursor */
+        .page-item,
+        .page-item .page-title-edit {
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .page-item .page-title-edit {
+            flex: 1;
+        }
+
+        /* Only show the text I-beam cursor while actively renaming */
+        .page-item .page-title-edit[contenteditable="true"] {
+            cursor: text;
+            user-select: text;
+        }

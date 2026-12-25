@@ -1,6 +1,8 @@
 feather.replace();
 
-        const API_BASE_URL = window.EASYWRITE_API_URL || 'http://127.0.0.1:5000';
+        const API_BASE_URL = window.EASYWRITE_API_URL || (
+            window.location.protocol.startsWith('http') ? window.location.origin : 'http://127.0.0.1:5000'
+        );
 
         // --- THEME ENGINE ---
         const themeToggleBtn = document.getElementById('themeToggleBtn');
@@ -71,14 +73,15 @@ feather.replace();
                 const textContent = textInput.innerText.trim();
                 if (textContent) {
                     const sizes = { 2: 16, 4: 20, 7: 28, 12: 40, 20: 64 };
-                    history.push({
-                        type: 'text', text: textContent, color: currentColor, font: currentFont,
-                        size: sizes[currentWidth] || 24, x: textWorldPos.x, y: textWorldPos.y
-                    });
-                    redoStack = [];
-                    undoBtn.disabled = false;
-                    saveWorkspace();
-                    redrawCanvas();
+                    commit(getActivePage(), [], [{
+                        type: 'text',
+                        text: textContent,
+                        color: currentColor,
+                        font: currentFont,
+                        size: sizes[currentWidth] || 24,
+                        x: textWorldPos.x,
+                        y: textWorldPos.y
+                    }]);
                 }
                 textInput.style.display = 'none';
                 textInput.innerHTML = '';
@@ -102,6 +105,7 @@ feather.replace();
             const file = e.target.files[0];
             if (!file) return;
 
+            const targetPage = getActivePage();
             const reader = new FileReader();
             reader.onload = function(event) {
                 const img = new Image();
@@ -116,15 +120,15 @@ feather.replace();
                     const centerX = -cameraOffset.x / cameraZoom + (canvas.clientWidth / 2 / cameraZoom) - (w / 2);
                     const centerY = -cameraOffset.y / cameraZoom + (canvas.clientHeight / 2 / cameraZoom) - (h / 2);
 
-                    history.push({
-                        type: 'image', img: img,
+                    commit(targetPage, [], [{
+                        type: 'image',
+                        img: img,
                         src: event.target.result,
-                        x: centerX, y: centerY, w: w, h: h
-                    });
-                    redoStack = [];
-                    undoBtn.disabled = false;
-                    saveWorkspace();
-                    redrawCanvas();
+                        x: centerX,
+                        y: centerY,
+                        w: w,
+                        h: h
+                    }]);
                 };
                 img.src = event.target.result;
             };
@@ -147,44 +151,132 @@ feather.replace();
         let currentWidth = 4;
         let lastRecognizedText = "";
 
-        // Multi-Page State
+        // --- MULTI-PAGE STATE & COMMAND-BASED UNDO/REDO ---
         let pages = [];
         let currentPageId = null;
 
-        let history = [];
         const spatialIndex = new SpatialIndex();
-        function rebuildSpatialIndex() {
-            spatialIndex.rebuild(history, getActionBounds);
-        }
-
-        let redoStack = [];
         let currentAction = null;
         let minX = Infinity, minY = Infinity, maxX = 0, maxY = 0;
 
         function generateId() { return Date.now().toString(36) + Math.random().toString(36).substr(2); }
 
-        function switchPage(pageId) {
-            if (currentPageId) {
-                const activePage = pages.find(p => p.id === currentPageId);
-                if (activePage) {
-                    activePage.history = [...history];
-                    activePage.bgMode = bgMode;
-                    activePage.cameraOffset = { ...cameraOffset };
-                    activePage.cameraZoom = cameraZoom;
+        function getActivePage() {
+            return pages.find(p => p.id === currentPageId) || null;
+        }
+
+        function getPageItems(page = getActivePage()) {
+            return page ? page.items : [];
+        }
+
+        function cloneItem(item) {
+            if (!item) return null;
+            const { img, ...rest } = item;
+            const copy = JSON.parse(JSON.stringify(rest));
+            if (img) copy.img = img;
+            return copy;
+        }
+
+        function ensureItemMeta(page, item) {
+            if (!item.id) item.id = generateId();
+            if (typeof item.order !== 'number') {
+                item.order = page.nextOrder++;
+            } else if (item.order >= page.nextOrder) {
+                page.nextOrder = item.order + 1;
+            }
+            return item;
+        }
+
+        function apply(page, removed, added) {
+            const removeIds = new Set(removed.map(item => item.id));
+            if (removeIds.size > 0) {
+                page.items = page.items.filter(item => !removeIds.has(item.id));
+            }
+            if (added.length > 0) {
+                for (const item of added) {
+                    page.items.push(cloneItem(item));
                 }
+                page.items.sort((a, b) => a.order - b.order);
+            }
+        }
+
+        function syncUndoRedoButtons() {
+            const page = getActivePage();
+            undoBtn.disabled = !page || page.undoStack.length === 0;
+            redoBtn.disabled = !page || page.redoStack.length === 0;
+        }
+
+        function rebuildSpatialIndex() {
+            spatialIndex.rebuild(getPageItems(), getActionBounds);
+        }
+
+        function commit(page, removed = [], added = []) {
+            if (!page || (removed.length === 0 && added.length === 0)) return [];
+
+            const preparedAdded = added.map(item => ensureItemMeta(page, cloneItem(item)));
+            const preparedRemoved = removed.map(cloneItem);
+
+            const cmd = { removed: preparedRemoved, added: preparedAdded };
+            apply(page, cmd.removed, cmd.added);
+
+            page.undoStack.push(cmd);
+            page.redoStack = [];
+
+            if (page.id === currentPageId) {
+                syncUndoRedoButtons();
+                rebuildSpatialIndex();
+                redrawCanvas();
+            }
+            saveWorkspace();
+            return preparedAdded;
+        }
+
+        function undo(page = getActivePage()) {
+            if (!page || page.undoStack.length === 0) return;
+            const cmd = page.undoStack.pop();
+            apply(page, cmd.added, cmd.removed);
+            page.redoStack.push(cmd);
+
+            activeSelection = null;
+            syncUndoRedoButtons();
+            rebuildSpatialIndex();
+            saveWorkspace();
+            redrawCanvas();
+        }
+
+        function redo(page = getActivePage()) {
+            if (!page || page.redoStack.length === 0) return;
+            const cmd = page.redoStack.pop();
+            apply(page, cmd.removed, cmd.added);
+            page.undoStack.push(cmd);
+
+            activeSelection = null;
+            syncUndoRedoButtons();
+            rebuildSpatialIndex();
+            saveWorkspace();
+            redrawCanvas();
+        }
+
+        function switchPage(pageId) {
+            if (minX !== Infinity) {
+                clearTimeout(autoRunTimer);
+                processWord();
+            }
+
+            const departingPage = getActivePage();
+            if (departingPage) {
+                departingPage.bgMode = bgMode;
+                departingPage.cameraOffset = { ...cameraOffset };
+                departingPage.cameraZoom = cameraZoom;
             }
 
             currentPageId = pageId;
-            const newPage = pages.find(p => p.id === currentPageId);
+            const newPage = getActivePage();
             if (newPage) {
-                history = [...newPage.history];
                 bgMode = newPage.bgMode || 'ruled';
-                cameraOffset = newPage.cameraOffset || { x: 0, y: 0 };
+                cameraOffset = newPage.cameraOffset ? { ...newPage.cameraOffset } : { x: 0, y: 0 };
                 cameraZoom = newPage.cameraZoom || 1;
-
-                redoStack = [];
-                undoBtn.disabled = history.length === 0;
-                redoBtn.disabled = true;
+                activeSelection = null;
 
                 const btn = document.getElementById('bgToggleBtn');
                 if (bgMode === 'grid') btn.innerHTML = '<i data-feather="grid"></i>';
@@ -192,6 +284,8 @@ feather.replace();
                 if (bgMode === 'none') btn.innerHTML = '<i data-feather="square"></i>';
                 feather.replace();
 
+                syncUndoRedoButtons();
+                rebuildSpatialIndex();
                 saveWorkspace();
                 renderSidebar();
                 redrawCanvas();
@@ -201,8 +295,15 @@ feather.replace();
         function createNewPage() {
             const newId = generateId();
             pages.push({
-                id: newId, title: `Lecture ${pages.length + 1}`,
-                history: [], bgMode: 'ruled', cameraOffset: { x: 0, y: 0 }, cameraZoom: 1
+                id: newId,
+                title: `Lecture ${pages.length + 1}`,
+                items: [],
+                undoStack: [],
+                redoStack: [],
+                nextOrder: 0,
+                bgMode: 'ruled',
+                cameraOffset: { x: 0, y: 0 },
+                cameraZoom: 1
             });
             switchPage(newId);
             document.getElementById('sidebar').classList.add('open');
@@ -215,30 +316,50 @@ feather.replace();
                 const item = document.createElement('div');
                 item.className = `page-item ${page.id === currentPageId ? 'active' : ''}`;
                 item.innerHTML = `
-                    <i data-feather="file-text" style="width:16px;"></i> 
-                    <span ${page.id === currentPageId ? 'contenteditable="true"' : ''} class="page-title-edit" data-id="${page.id}" spellcheck="false">${page.title}</span>
+                    <i data-feather="file-text" style="width:16px; flex-shrink:0;"></i>
+                    <span class="page-title-edit" data-id="${page.id}" spellcheck="false"></span>
                 `;
+                const titleSpan = item.querySelector('.page-title-edit');
+                titleSpan.textContent = page.title;
 
-                item.addEventListener('click', (e) => {
-                    if (e.target.tagName !== 'SPAN') switchPage(page.id);
+                // Click anywhere on the row (including the title text) to switch pages
+                item.addEventListener('click', () => {
+                    if (titleSpan.isContentEditable) return;
+                    if (page.id !== currentPageId) switchPage(page.id);
                 });
+
+                // Double-click the active page title to rename it
+                item.addEventListener('dblclick', (e) => {
+                    e.stopPropagation();
+                    titleSpan.contentEditable = 'true';
+                    titleSpan.focus();
+                    const range = document.createRange();
+                    range.selectNodeContents(titleSpan);
+                    const sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                });
+
+                titleSpan.addEventListener('blur', () => {
+                    titleSpan.contentEditable = 'false';
+                    page.title = titleSpan.innerText.trim() || 'Untitled';
+                    titleSpan.textContent = page.title;
+                    saveWorkspace();
+                });
+
+                titleSpan.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        titleSpan.blur();
+                    } else if (e.key === 'Escape') {
+                        titleSpan.textContent = page.title;
+                        titleSpan.blur();
+                    }
+                });
+
                 list.appendChild(item);
             });
             feather.replace();
-
-            document.querySelectorAll('.page-title-edit').forEach(span => {
-                span.addEventListener('blur', (e) => {
-                    const id = e.target.getAttribute('data-id');
-                    const p = pages.find(page => page.id === id);
-                    if (p) {
-                        p.title = e.target.innerText.trim() || 'Untitled';
-                        saveWorkspace();
-                    }
-                });
-                span.addEventListener('keydown', (e) => {
-                    if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
-                });
-            });
         }
 
         let cameraOffset = { x: 0, y: 0 };
@@ -259,6 +380,8 @@ feather.replace();
         let selectedAction = null;
         let activeSelection = null;
         let dragOffset = { x: 0, y: 0 };
+        let dragBeforeSnapshots = [];
+        let didTransformObject = false;
 
         function adjustZoom(zoomAmount, zoomPointX, zoomPointY) {
             if (isDragging) return;
@@ -288,9 +411,42 @@ feather.replace();
 
         let isDrawing = false;
         let autoRunTimer;
+        let resultsHideTimer = null;
+        let latestOcrRequestId = 0;
+
+        function hideResultsPanel(delayMs = 0, reqId = latestOcrRequestId) {
+            clearTimeout(resultsHideTimer);
+            if (delayMs === 0) {
+                if (reqId === latestOcrRequestId) resultsPanel.classList.remove('active');
+                return;
+            }
+            resultsHideTimer = setTimeout(() => {
+                if (reqId === latestOcrRequestId) resultsPanel.classList.remove('active');
+            }, delayMs);
+        }
 
         canvas.addEventListener('pointerdown', () => {
             document.getElementById('properties-panel').classList.remove('active');
+        });
+
+        // Double-click in Select mode to toggle OCR item between original ink and typeset text
+        canvas.addEventListener('dblclick', (e) => {
+            if (isLocked || currentTool !== 'select') return;
+            const loc = getEventLocation(e);
+            const pageItems = getPageItems();
+            for (let i = pageItems.length - 1; i >= 0; i--) {
+                const action = pageItems[i];
+                if (action.type !== 'ocr_text' || !Array.isArray(action.ink) || action.ink.length === 0) continue;
+                const b = getActionBounds(action);
+                if (b && loc.x >= b.x && loc.x <= b.x + b.w && loc.y >= b.y && loc.y <= b.y + b.h) {
+                    const updated = cloneItem(action);
+                    updated.showInk = !updated.showInk;
+                    commit(getActivePage(), [action], [updated]);
+                    activeSelection = getPageItems().find(item => item.id === updated.id) || null;
+                    redrawCanvas();
+                    return;
+                }
+            }
         });
 
         // 1. UNIVERSAL BOUNDING BOX CALCULATOR
@@ -356,10 +512,11 @@ feather.replace();
             };
 
             const candidates = spatialIndex.queryOrdered(queryBox).reverse();
-            let erasedTargets = [];
+            const seenIds = new Set();
+            const erasedItems = [];
 
-            for (const { action, z } of candidates) {
-                if (action.type === 'erase_record') continue;
+            for (const { action } of candidates) {
+                if (!action || seenIds.has(action.id)) continue;
 
                 let hit = false;
                 if (action.type === 'stroke') {
@@ -374,21 +531,13 @@ feather.replace();
                 }
 
                 if (hit) {
-                    const idx = history[z] === action ? z : history.indexOf(action);
-                    if (idx !== -1) {
-                        const removedItem = history.splice(idx, 1)[0];
-                        erasedTargets.push({ item: removedItem, originalIndex: idx });
-                    }
+                    seenIds.add(action.id);
+                    erasedItems.push(action);
                 }
             }
 
-            if (erasedTargets.length > 0) {
-                history.push({ type: 'erase_record', targets: erasedTargets });
-                redoStack = [];
-                document.getElementById('undoBtn').disabled = false;
-                document.getElementById('redoBtn').disabled = true;
-                saveWorkspace();
-                redrawCanvas();
+            if (erasedItems.length > 0) {
+                commit(getActivePage(), erasedItems, []);
             }
         }
 
@@ -457,8 +606,9 @@ feather.replace();
                         if (b && loc.x >= b.x && loc.x <= b.x + b.w && loc.y >= b.y && loc.y <= b.y + b.h) selectedAction = activeSelection;
                     }
                     if (!selectedAction) {
-                        for (let i = history.length - 1; i >= 0; i--) {
-                            let action = history[i];
+                        const pageItems = getPageItems();
+                        for (let i = pageItems.length - 1; i >= 0; i--) {
+                            let action = pageItems[i];
                             let b = getActionBounds(action);
                             if (b && loc.x >= b.x && loc.x <= b.x + b.w && loc.y >= b.y && loc.y <= b.y + b.h) { selectedAction = action; break; }
                         }
@@ -468,6 +618,11 @@ feather.replace();
                 activeSelection = selectedAction; redrawCanvas();
 
                 if (selectedAction) {
+                    dragBeforeSnapshots = selectedAction.type === 'group'
+                        ? selectedAction.items.map(cloneItem)
+                        : [cloneItem(selectedAction)];
+                    didTransformObject = false;
+
                     if (isResizingObject) {
                         const cursors = { tl: 'nwse-resize', br: 'nwse-resize', tr: 'nesw-resize', bl: 'nesw-resize', tc: 'ns-resize', bc: 'ns-resize', lc: 'ew-resize', rc: 'ew-resize' };
                         canvas.style.cursor = cursors[resizeHandle] || 'pointer';
@@ -587,8 +742,9 @@ feather.replace();
                         if (b && loc.x >= b.x && loc.x <= b.x + b.w && loc.y >= b.y && loc.y <= b.y + b.h) hoveringBody = true;
                     }
                     if (!hoveringBody) {
-                        for (let i = history.length - 1; i >= 0; i--) {
-                            let b = getActionBounds(history[i]);
+                        const pageItems = getPageItems();
+                        for (let i = pageItems.length - 1; i >= 0; i--) {
+                            let b = getActionBounds(pageItems[i]);
                             if (b && loc.x >= b.x && loc.x <= b.x + b.w && loc.y >= b.y && loc.y <= b.y + b.h) { hoveringBody = true; break; }
                         }
                     }
@@ -612,13 +768,25 @@ feather.replace();
                     else if (resizeHandle === 'bc') { newH = loc.y - newY; } else if (resizeHandle === 'tc') { newH = bottomY - loc.y; newY = loc.y; }
 
                     if (newW > 10 && newH > 10) {
+                        didTransformObject = true;
                         if (selectedAction.type === 'image') {
                             selectedAction.w = newW; selectedAction.h = newH; selectedAction.x = newX; selectedAction.y = newY;
                         } else if (selectedAction.type === 'shape') {
                             if (selectedAction.startX <= selectedAction.endX) { selectedAction.startX = newX; selectedAction.endX = newX + newW; } else { selectedAction.startX = newX + newW; selectedAction.endX = newX; }
                             if (selectedAction.startY <= selectedAction.endY) { selectedAction.startY = newY; selectedAction.endY = newY + newH; } else { selectedAction.startY = newY + newH; selectedAction.endY = newY; }
                         } else if (selectedAction.type === 'ocr_text') {
-                            selectedAction.box.w = newW; selectedAction.box.h = newH; selectedAction.box.x = newX; selectedAction.box.y = newY;
+                            const oldBox = selectedAction.box;
+                            const sx = newW / oldBox.w;
+                            const sy = newH / oldBox.h;
+                            if (Array.isArray(selectedAction.ink)) {
+                                for (const s of selectedAction.ink) {
+                                    for (const p of s.points) {
+                                        p.x = newX + (p.x - oldBox.x) * sx;
+                                        p.y = newY + (p.y - oldBox.y) * sy;
+                                    }
+                                }
+                            }
+                            selectedAction.box = { x: newX, y: newY, w: newW, h: newH };
                         } else if (selectedAction.type === 'text') {
                             const linesCount = selectedAction.text.split('\n').length;
                             selectedAction.size = Math.max(10, newH / (linesCount * 1.2));
@@ -632,27 +800,41 @@ feather.replace();
                 if (isDraggingObject && b) {
                     let newX = loc.x - dragOffset.x; let newY = loc.y - dragOffset.y;
                     let dx = newX - b.x; let dy = newY - b.y;
-
-                    if (selectedAction.type === 'group') {
-                        selectedAction.x += dx; selectedAction.y += dy;
-                        for (let item of selectedAction.items) {
-                            if (item.type === 'image') { item.x += dx; item.y += dy; }
-                            else if (item.type === 'ocr_text') { item.box.x += dx; item.box.y += dy; }
-                            else if (item.type === 'text') { item.x += dx; item.y += dy; }
-                            else if (item.type === 'shape') { item.startX += dx; item.endX += dx; item.startY += dy; item.endY += dy; }
-                            else if (item.type === 'stroke') { for (let p of item.points) { p.x += dx; p.y += dy; } }
+                    if (dx !== 0 || dy !== 0) {
+                        didTransformObject = true;
+                        if (selectedAction.type === 'group') {
+                            selectedAction.x += dx; selectedAction.y += dy;
+                            for (let item of selectedAction.items) {
+                                if (item.type === 'image') { item.x += dx; item.y += dy; }
+                                else if (item.type === 'ocr_text') {
+                                    item.box.x += dx; item.box.y += dy;
+                                    if (Array.isArray(item.ink)) {
+                                        for (const s of item.ink) {
+                                            for (const p of s.points) { p.x += dx; p.y += dy; }
+                                        }
+                                    }
+                                }
+                                else if (item.type === 'text') { item.x += dx; item.y += dy; }
+                                else if (item.type === 'shape') { item.startX += dx; item.endX += dx; item.startY += dy; item.endY += dy; }
+                                else if (item.type === 'stroke') { for (let p of item.points) { p.x += dx; p.y += dy; } }
+                            }
+                        } else if (selectedAction.type === 'stroke') {
+                            for (let p of selectedAction.points) { p.x += dx; p.y += dy; }
+                        } else if (selectedAction.type === 'image') {
+                            selectedAction.x += dx; selectedAction.y += dy;
+                        } else if (selectedAction.type === 'ocr_text') {
+                            selectedAction.box.x += dx; selectedAction.box.y += dy;
+                            if (Array.isArray(selectedAction.ink)) {
+                                for (const s of selectedAction.ink) {
+                                    for (const p of s.points) { p.x += dx; p.y += dy; }
+                                }
+                            }
+                        } else if (selectedAction.type === 'text') {
+                            selectedAction.x += dx; selectedAction.y += dy;
+                        } else if (selectedAction.type === 'shape') {
+                            selectedAction.startX += dx; selectedAction.endX += dx;
+                            selectedAction.startY += dy; selectedAction.endY += dy;
                         }
-                    } else if (selectedAction.type === 'stroke') {
-                        for (let p of selectedAction.points) { p.x += dx; p.y += dy; }
-                    } else if (selectedAction.type === 'image') {
-                        selectedAction.x += dx; selectedAction.y += dy;
-                    } else if (selectedAction.type === 'ocr_text') {
-                        selectedAction.box.x += dx; selectedAction.box.y += dy;
-                    } else if (selectedAction.type === 'text') {
-                        selectedAction.x += dx; selectedAction.y += dy;
-                    } else if (selectedAction.type === 'shape') {
-                        selectedAction.startX += dx; selectedAction.endX += dx;
-                        selectedAction.startY += dy; selectedAction.endY += dy;
                     }
                     redrawCanvas(); return;
                 }
@@ -688,8 +870,9 @@ feather.replace();
             if (currentTool === 'lasso' && isDrawing) {
                 isDrawing = false;
                 let selectedItems = [];
-                for (let i = 0; i < history.length; i++) {
-                    let action = history[i]; let b = getActionBounds(action);
+                const pageItems = getPageItems();
+                for (let i = 0; i < pageItems.length; i++) {
+                    let action = pageItems[i]; let b = getActionBounds(action);
                     if (!b) continue;
 
                     let cx = b.x + b.w / 2; let cy = b.y + b.h / 2;
@@ -720,12 +903,30 @@ feather.replace();
             }
 
             if (isDraggingObject || isResizingObject) {
-                isDraggingObject = false; isResizingObject = false; selectedAction = null;
-                saveWorkspace();
-                redrawCanvas();
+                if (didTransformObject && selectedAction && dragBeforeSnapshots.length > 0) {
+                    const afterItems = selectedAction.type === 'group'
+                        ? selectedAction.items.map(cloneItem)
+                        : [cloneItem(selectedAction)];
+                    commit(getActivePage(), dragBeforeSnapshots, afterItems);
+
+                    const pageItems = getPageItems();
+                    if (activeSelection && activeSelection.type === 'group') {
+                        const ids = new Set(afterItems.map(i => i.id));
+                        activeSelection.items = pageItems.filter(i => ids.has(i.id));
+                    } else if (afterItems.length === 1) {
+                        activeSelection = pageItems.find(i => i.id === afterItems[0].id) || null;
+                    }
+                }
+
+                isDraggingObject = false;
+                isResizingObject = false;
+                selectedAction = null;
+                dragBeforeSnapshots = [];
+                didTransformObject = false;
                 canvas.style.cursor = spacePressed || currentTool === 'hand' ? 'grab' : (currentTool === 'select' ? 'default' : 'crosshair');
                 return;
             }
+
             if (isDragging) {
                 isDragging = false; canvas.style.cursor = spacePressed || currentTool === 'hand' ? 'grab' : (currentTool === 'select' ? 'default' : 'crosshair'); return;
             }
@@ -733,16 +934,13 @@ feather.replace();
             isDrawing = false;
 
             if (currentAction) {
-                if (currentAction.type === 'stroke') {
-                    currentAction.ocrActive = isAutoOcrEnabled;
-                    currentAction.isMath = isMathModeActive;
-                }
-
-                history.push(currentAction); redoStack = [];
-                document.getElementById('undoBtn').disabled = false; document.getElementById('redoBtn').disabled = true;
+                const finishedAction = currentAction;
                 currentAction = null;
-                saveWorkspace();
-                redrawCanvas();
+                if (finishedAction.type === 'stroke') {
+                    finishedAction.ocrActive = isAutoOcrEnabled;
+                    finishedAction.isMath = isMathModeOn();
+                }
+                commit(getActivePage(), [], [finishedAction]);
             }
 
             if (currentTool === 'pen' && isAutoOcrEnabled) {
@@ -754,6 +952,155 @@ feather.replace();
         window.addEventListener('pointermove', draw);
         window.addEventListener('pointerup', endPosition);
         window.addEventListener('pointercancel', endPosition);
+
+        function drawStroke(targetCtx, action, darkMode = isDarkMode) {
+            let renderColor = action.color;
+            if (renderColor === '#1e1e1e' && darkMode) renderColor = '#ececf1';
+            if (renderColor === '#ececf1' && !darkMode) renderColor = '#1e1e1e';
+
+            targetCtx.globalCompositeOperation = 'source-over';
+            if (action.tool === 'eraser') {
+                targetCtx.globalCompositeOperation = 'destination-out';
+            } else if (action.tool === 'highlighter') {
+                targetCtx.globalAlpha = 0.4;
+                targetCtx.globalCompositeOperation = darkMode ? 'screen' : 'multiply';
+            }
+
+            targetCtx.lineCap = 'round';
+            targetCtx.lineJoin = 'round';
+            targetCtx.strokeStyle = renderColor;
+
+            if (action.points.length > 2 && action.tool === 'pen') {
+                for (let i = 1; i < action.points.length - 1; i++) {
+                    const p0 = action.points[i - 1];
+                    const p1 = action.points[i];
+                    const p2 = action.points[i + 1];
+
+                    const midX1 = (p0.x + p1.x) / 2;
+                    const midY1 = (p0.y + p1.y) / 2;
+                    const midX2 = (p1.x + p2.x) / 2;
+                    const midY2 = (p1.y + p2.y) / 2;
+
+                    targetCtx.beginPath();
+                    if (i === 1) targetCtx.moveTo(p0.x, p0.y);
+                    else targetCtx.moveTo(midX1, midY1);
+
+                    targetCtx.quadraticCurveTo(p1.x, p1.y, midX2, midY2);
+                    const avgPress = ((p0.p || 0.5) + (p1.p || 0.5) + (p2.p || 0.5)) / 3;
+                    targetCtx.lineWidth = action.width * (avgPress * 1.0 + 0.3);
+                    targetCtx.stroke();
+                }
+
+                const last = action.points[action.points.length - 1];
+                const secondLast = action.points[action.points.length - 2];
+                targetCtx.beginPath();
+                targetCtx.moveTo((secondLast.x + last.x) / 2, (secondLast.y + last.y) / 2);
+                targetCtx.lineTo(last.x, last.y);
+                targetCtx.lineWidth = action.width * ((last.p || 0.5) * 1.5 + 0.25);
+                targetCtx.stroke();
+            } else if (action.points.length > 2) {
+                targetCtx.beginPath();
+                targetCtx.lineWidth = action.width;
+                targetCtx.moveTo(action.points[0].x, action.points[0].y);
+                for (let i = 1; i < action.points.length - 1; i++) {
+                    const midX = (action.points[i].x + action.points[i + 1].x) / 2;
+                    const midY = (action.points[i].y + action.points[i + 1].y) / 2;
+                    targetCtx.quadraticCurveTo(action.points[i].x, action.points[i].y, midX, midY);
+                }
+                const last = action.points[action.points.length - 1];
+                targetCtx.lineTo(last.x, last.y);
+                targetCtx.stroke();
+            } else if (action.points.length > 0) {
+                targetCtx.beginPath();
+                targetCtx.lineWidth = action.width;
+                targetCtx.moveTo(action.points[0].x, action.points[0].y);
+                for (let i = 1; i < action.points.length; i++) targetCtx.lineTo(action.points[i].x, action.points[i].y);
+                targetCtx.stroke();
+            }
+
+            targetCtx.globalAlpha = 1.0;
+            targetCtx.globalCompositeOperation = 'source-over';
+        }
+
+        function drawItem(targetCtx, action, darkMode = isDarkMode) {
+            targetCtx.globalCompositeOperation = 'source-over';
+
+            let renderColor = action.color;
+            if (renderColor === '#1e1e1e' && darkMode) renderColor = '#ececf1';
+            if (renderColor === '#ececf1' && !darkMode) renderColor = '#1e1e1e';
+
+            if (action.type === 'stroke') {
+                drawStroke(targetCtx, action, darkMode);
+            } else if (action.type === 'shape') {
+                targetCtx.beginPath();
+                targetCtx.lineWidth = action.width;
+                targetCtx.strokeStyle = renderColor;
+                targetCtx.lineCap = 'round';
+                targetCtx.lineJoin = 'round';
+
+                if (action.shapeType === 'rect') {
+                    targetCtx.strokeRect(action.startX, action.startY, action.endX - action.startX, action.endY - action.startY);
+                } else if (action.shapeType === 'circle') {
+                    const radiusX = Math.abs(action.endX - action.startX) / 2;
+                    const radiusY = Math.abs(action.endY - action.startY) / 2;
+                    const centerX = action.startX + (action.endX - action.startX) / 2;
+                    const centerY = action.startY + (action.endY - action.startY) / 2;
+                    targetCtx.ellipse(centerX, centerY, radiusX, radiusY, 0, 0, 2 * Math.PI);
+                    targetCtx.stroke();
+                } else if (action.shapeType === 'line') {
+                    targetCtx.moveTo(action.startX, action.startY);
+                    targetCtx.lineTo(action.endX, action.endY);
+                    targetCtx.stroke();
+                } else if (action.shapeType === 'diamond') {
+                    const cx = action.startX + (action.endX - action.startX) / 2;
+                    const cy = action.startY + (action.endY - action.startY) / 2;
+                    targetCtx.moveTo(cx, action.startY);
+                    targetCtx.lineTo(action.endX, cy);
+                    targetCtx.lineTo(cx, action.endY);
+                    targetCtx.lineTo(action.startX, cy);
+                    targetCtx.closePath();
+                    targetCtx.stroke();
+                } else if (action.shapeType === 'arrow') {
+                    targetCtx.moveTo(action.startX, action.startY);
+                    targetCtx.lineTo(action.endX, action.endY);
+                    const dx = action.endX - action.startX;
+                    const dy = action.endY - action.startY;
+                    const lineLength = Math.sqrt(dx * dx + dy * dy);
+                    const angle = Math.atan2(dy, dx);
+                    const headlen = Math.max(5, Math.min(lineLength * 0.2, 30)) + action.width;
+                    targetCtx.moveTo(action.endX, action.endY);
+                    targetCtx.lineTo(action.endX - headlen * Math.cos(angle - Math.PI / 7), action.endY - headlen * Math.sin(angle - Math.PI / 7));
+                    targetCtx.moveTo(action.endX, action.endY);
+                    targetCtx.lineTo(action.endX - headlen * Math.cos(angle + Math.PI / 7), action.endY - headlen * Math.sin(angle + Math.PI / 7));
+                    targetCtx.stroke();
+                }
+            } else if (action.type === 'text') {
+                const fontFam = action.font || "system-ui, sans-serif";
+                targetCtx.font = `300 ${action.size}px ${fontFam}`;
+                targetCtx.fillStyle = renderColor;
+                targetCtx.textBaseline = "top";
+                const lines = action.text.split('\n');
+                const lineHeight = action.size * 1.2;
+                lines.forEach((line, i) => { targetCtx.fillText(line, action.x, action.y + (i * lineHeight)); });
+            } else if (action.type === 'image') {
+                if (action.img && action.img.complete && action.img.naturalWidth > 0) {
+                    targetCtx.drawImage(action.img, action.x, action.y, action.w, action.h);
+                }
+            } else if (action.type === 'ocr_text') {
+                if (action.showInk && Array.isArray(action.ink) && action.ink.length > 0) {
+                    for (const stroke of action.ink) {
+                        drawStroke(targetCtx, stroke, darkMode);
+                    }
+                } else {
+                    const fontSize = Math.max(14, action.box.h * 0.5);
+                    const fontFam = action.font || "'Segoe Script', 'Bradley Hand', cursive";
+                    targetCtx.font = `300 ${fontSize}px ${fontFam}`;
+                    targetCtx.fillStyle = renderColor;
+                    targetCtx.textBaseline = "middle";
+                    targetCtx.fillText(action.text, action.box.x + 10, action.box.y + (action.box.h / 2));
+                }
+            }
+        }
 
         function redrawCanvas() {
             zoomText.innerText = Math.round(cameraZoom * 100) + '%';
@@ -798,127 +1145,9 @@ feather.replace();
             if (currentAction) objectsToDraw.push(currentAction);
 
             for (let action of objectsToDraw) {
-                if (action.type === 'erase_record') continue;
+                drawItem(ctx, action, isDarkMode);
 
-                ctx.globalCompositeOperation = 'source-over';
-
-                let renderColor = action.color;
-                if (renderColor === '#1e1e1e' && isDarkMode) renderColor = '#ececf1';
-                if (renderColor === '#ececf1' && !isDarkMode) renderColor = '#1e1e1e';
-
-                if (action.type === 'stroke') {
-                    if (action.tool === 'eraser') {
-                        ctx.globalCompositeOperation = 'destination-out';
-                    } else if (action.tool === 'highlighter') {
-                        ctx.globalAlpha = 0.4;
-                        ctx.globalCompositeOperation = isDarkMode ? 'screen' : 'multiply';
-                    }
-
-                    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = renderColor;
-
-                    if (action.points.length > 2 && action.tool === 'pen') {
-                        for (let i = 1; i < action.points.length - 1; i++) {
-                            const p0 = action.points[i - 1];
-                            const p1 = action.points[i];
-                            const p2 = action.points[i + 1];
-
-                            const midX1 = (p0.x + p1.x) / 2;
-                            const midY1 = (p0.y + p1.y) / 2;
-                            const midX2 = (p1.x + p2.x) / 2;
-                            const midY2 = (p1.y + p2.y) / 2;
-
-                            ctx.beginPath();
-                            if (i === 1) ctx.moveTo(p0.x, p0.y);
-                            else ctx.moveTo(midX1, midY1);
-
-                            ctx.quadraticCurveTo(p1.x, p1.y, midX2, midY2);
-                            const avgPress = ((p0.p || 0.5) + (p1.p || 0.5) + (p2.p || 0.5)) / 3;
-                            ctx.lineWidth = action.width * (avgPress * 1.0 + 0.3);
-                            ctx.stroke();
-                        }
-
-                        const last = action.points[action.points.length - 1];
-                        const secondLast = action.points[action.points.length - 2];
-                        ctx.beginPath();
-                        ctx.moveTo((secondLast.x + last.x) / 2, (secondLast.y + last.y) / 2);
-                        ctx.lineTo(last.x, last.y);
-                        ctx.lineWidth = action.width * ((last.p || 0.5) * 1.5 + 0.25);
-                        ctx.stroke();
-                    } else if (action.points.length > 2) {
-                        ctx.beginPath();
-                        ctx.lineWidth = action.width;
-                        ctx.moveTo(action.points[0].x, action.points[0].y);
-                        for (let i = 1; i < action.points.length - 1; i++) {
-                            const midX = (action.points[i].x + action.points[i + 1].x) / 2;
-                            const midY = (action.points[i].y + action.points[i + 1].y) / 2;
-                            ctx.quadraticCurveTo(action.points[i].x, action.points[i].y, midX, midY);
-                        }
-                        const last = action.points[action.points.length - 1];
-                        ctx.lineTo(last.x, last.y);
-                        ctx.stroke();
-                    } else if (action.points.length > 0) {
-                        ctx.beginPath(); ctx.lineWidth = action.width;
-                        ctx.moveTo(action.points[0].x, action.points[0].y);
-                        for (let i = 1; i < action.points.length; i++) ctx.lineTo(action.points[i].x, action.points[i].y);
-                        ctx.stroke();
-                    }
-
-                    ctx.globalAlpha = 1.0;
-                    ctx.globalCompositeOperation = 'source-over';
-                } else if (action.type === 'shape') {
-                    ctx.beginPath(); ctx.lineWidth = action.width; ctx.strokeStyle = renderColor; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-                    if (action.shapeType === 'rect') {
-                        ctx.strokeRect(action.startX, action.startY, action.endX - action.startX, action.endY - action.startY);
-                    } else if (action.shapeType === 'circle') {
-                        let radiusX = Math.abs(action.endX - action.startX) / 2;
-                        let radiusY = Math.abs(action.endY - action.startY) / 2;
-                        let centerX = action.startX + (action.endX - action.startX) / 2;
-                        let centerY = action.startY + (action.endY - action.startY) / 2;
-                        ctx.ellipse(centerX, centerY, radiusX, radiusY, 0, 0, 2 * Math.PI);
-                        ctx.stroke();
-                    } else if (action.shapeType === 'line') {
-                        ctx.moveTo(action.startX, action.startY); ctx.lineTo(action.endX, action.endY); ctx.stroke();
-                    } else if (action.shapeType === 'diamond') {
-                        let cx = action.startX + (action.endX - action.startX) / 2;
-                        let cy = action.startY + (action.endY - action.startY) / 2;
-                        ctx.moveTo(cx, action.startY); ctx.lineTo(action.endX, cy);
-                        ctx.lineTo(cx, action.endY); ctx.lineTo(action.startX, cy);
-                        ctx.closePath(); ctx.stroke();
-                    } else if (action.shapeType === 'arrow') {
-                        ctx.moveTo(action.startX, action.startY); ctx.lineTo(action.endX, action.endY);
-                        let dx = action.endX - action.startX; let dy = action.endY - action.startY;
-                        let lineLength = Math.sqrt(dx * dx + dy * dy); let angle = Math.atan2(dy, dx);
-                        let headlen = Math.max(5, Math.min(lineLength * 0.2, 30)) + action.width;
-                        ctx.moveTo(action.endX, action.endY);
-                        ctx.lineTo(action.endX - headlen * Math.cos(angle - Math.PI / 7), action.endY - headlen * Math.sin(angle - Math.PI / 7));
-                        ctx.moveTo(action.endX, action.endY);
-                        ctx.lineTo(action.endX - headlen * Math.cos(angle + Math.PI / 7), action.endY - headlen * Math.sin(angle + Math.PI / 7));
-                        ctx.stroke();
-                    }
-                } else if (action.type === 'text') {
-                    const fontFam = action.font || "system-ui, sans-serif";
-                    ctx.font = `300 ${action.size}px ${fontFam}`;
-                    ctx.fillStyle = renderColor;
-                    ctx.textBaseline = "top";
-                    const lines = action.text.split('\n');
-                    const lineHeight = action.size * 1.2;
-                    lines.forEach((line, i) => { ctx.fillText(line, action.x, action.y + (i * lineHeight)); });
-                } else if (action.type === 'image') {
-                    ctx.globalCompositeOperation = 'source-over';
-                    if (action.img && action.img.complete && action.img.naturalWidth > 0) {
-                        ctx.drawImage(action.img, action.x, action.y, action.w, action.h);
-                    }
-                } else if (action.type === 'ocr_text') {
-                    const fontSize = Math.max(14, action.box.h * 0.5);
-                    const fontFam = action.font || "'Segoe Script', 'Bradley Hand', cursive";
-
-                    ctx.font = `300 ${fontSize}px ${fontFam}`;
-                    ctx.fillStyle = renderColor;
-                    ctx.textBaseline = "middle";
-                    ctx.fillText(action.text, action.box.x + 10, action.box.y + (action.box.h / 2));
-                }
-
-                if (currentTool === 'select' && action === activeSelection) {
+                if (currentTool === 'select' && activeSelection && action.id === activeSelection.id) {
                     let b = getActionBounds(action);
                     if (b) {
                         const handleSize = 8 / cameraZoom;
@@ -1027,74 +1256,100 @@ feather.replace();
             ctx.restore();
         }
 
-        // --- UNIFIED MATH RENDERER ENGINE ---
-        async function renderMathToCanvas(latexString, x, y, width, height) {
-            return new Promise((resolve) => {
-                try {
-                    const mathHtml = katex.renderToString(latexString, {
-                        displayMode: true,
-                        throwOnError: false,
-                        output: 'html'
-                    });
+        // --- MATHJAX SVG RENDERER ENGINE (Self-Contained Paths) ---
+        async function renderMathToCanvas(latexString, x, y, width, height, targetPage, strokesToRemove, expectedMeta) {
+            if (!window.MathJax || typeof window.MathJax.tex2svgPromise !== 'function') {
+                console.warn('MathJax is not loaded yet.');
+                return false;
+            }
 
-                    const safeWidth = Math.max(width + 120, 300);
-                    const safeHeight = Math.max(height + 120, 200);
+            try {
+                const container = await window.MathJax.tex2svgPromise(latexString, { display: true });
+                const svgEl = container.querySelector('svg');
+                if (!svgEl) return false;
 
-                    const svgData = `
-                        <svg xmlns="http://www.w3.org/2000/svg" width="${safeWidth}" height="${safeHeight}">
-                            <foreignObject width="100%" height="100%">
-                                <div xmlns="http://www.w3.org/1999/xhtml" style="width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;">
-                                    <style>
-                                        @import url('https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css');
-                                        .katex-display, .katex {
-                                            line-height: normal !important;
-                                            margin: 0 !important;
-                                        }
-                                        .katex .mathnormal, .katex .mord, .katex .mtext {
-                                            font-family: ${currentFont} !important;
-                                            font-weight: 400 !important;
-                                        }
-                                        .katex .msupsub {
-                                            transform: translateY(-0.2em);
-                                            display: inline-block;
-                                        }
-                                    </style>
-                                    <div style="font-size: 28px; color: ${currentColor};">${mathHtml}</div>
-                                </div>
-                            </foreignObject>
-                        </svg>
-                    `;
+                let renderColor = currentColor;
+                if (renderColor === '#1e1e1e' && isDarkMode) renderColor = '#ececf1';
+                if (renderColor === '#ececf1' && !isDarkMode) renderColor = '#1e1e1e';
 
-                    const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgData);
+                const vb = (svgEl.getAttribute('viewBox') || '0 0 1000 500').split(/\s+/).map(Number);
+                const vbW = vb[2] || 1000;
+                const vbH = vb[3] || 500;
+                const pxPerUnit = 0.036;
+                const pxW = Math.max(32, Math.round(vbW * pxPerUnit));
+                const pxH = Math.max(24, Math.round(vbH * pxPerUnit));
 
+                svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+                svgEl.setAttribute('width', `${pxW}px`);
+                svgEl.setAttribute('height', `${pxH}px`);
+                svgEl.setAttribute('color', renderColor);
+                svgEl.removeAttribute('style');
+
+                const svgString = new XMLSerializer().serializeToString(svgEl);
+                const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString);
+
+                return await new Promise((resolve) => {
                     const img = new Image();
                     img.onload = () => {
-                        history.push({
+                        if (expectedMeta && !strokesStillUnchanged(targetPage, expectedMeta)) {
+                            resolve(false);
+                            return;
+                        }
+                        commit(targetPage, strokesToRemove, [{
                             type: 'image',
-                            img: img, src: url,
-                            x: x - ((safeWidth - width) / 2),
-                            y: y - ((safeHeight - height) / 2),
-                            w: safeWidth, h: safeHeight,
+                            img: img,
+                            src: url,
+                            x: x + (width - pxW) / 2,
+                            y: y + (height - pxH) / 2,
+                            w: pxW,
+                            h: pxH,
                             latex: latexString
-                        });
-                        saveWorkspace();
-                        redrawCanvas();
+                        }]);
                         resolve(true);
                     };
                     img.onerror = () => resolve(false);
                     img.src = url;
-                } catch (error) {
-                    console.warn("AI generated invalid math syntax. Ignoring stroke.");
-                    resolve(false);
-                }
-            });
+                });
+            } catch (error) {
+                console.warn('MathJax failed to render LaTeX:', error);
+                return false;
+            }
         }
 
-        // --- NON-BLOCKING OCR PIPELINE ---
+        // --- NON-BLOCKING OCR PIPELINE (INK-PRESERVING + RACE-SAFE) ---
+        function strokeFingerprint(stroke) {
+            if (!stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) return '';
+            const first = stroke.points[0];
+            const last = stroke.points[stroke.points.length - 1];
+            return `${stroke.points.length}:${first.x.toFixed(1)},${first.y.toFixed(1)}:${last.x.toFixed(1)},${last.y.toFixed(1)}`;
+        }
+
+        function strokesStillUnchanged(page, expectedMeta) {
+            if (!page) return false;
+            const byId = new Map(page.items.map(item => [item.id, item]));
+            for (const { id, fp } of expectedMeta) {
+                const current = byId.get(id);
+                if (!current || strokeFingerprint(current) !== fp) return false;
+            }
+            return true;
+        }
+
+        function showOcrStatus(message, isError = false) {
+            outputDiv.innerHTML = '';
+            const span = document.createElement('span');
+            span.style.color = isError ? '#e03131' : 'var(--text-muted)';
+            if (!isError) span.style.fontStyle = 'italic';
+            span.textContent = message;
+            outputDiv.appendChild(span);
+        }
+
         async function processWord() {
             if (minX === Infinity) return;
 
-            // 1. Snapshot bounding box & immediately reset globals so the user can keep writing
+            const pageId = currentPageId;
+            const startPage = pages.find(p => p.id === pageId);
+            if (!startPage) return;
+
             const pad = 20;
             let boxW = (maxX - minX) + (pad * 2);
             let boxH = (maxY - minY) + (pad * 2);
@@ -1102,10 +1357,9 @@ feather.replace();
             let boxY = minY - pad;
             minX = Infinity; minY = Infinity; maxX = 0; maxY = 0;
 
-            // 2. Claim only unclaimed OCR strokes so overlapping requests never collide
             const strokesToRemove = [];
-            for (let i = history.length - 1; i >= 0; i--) {
-                const stroke = history[i];
+            for (let i = startPage.items.length - 1; i >= 0; i--) {
+                const stroke = startPage.items[i];
                 if (stroke.type === 'stroke' && stroke.tool === 'pen' && stroke.ocrActive && !stroke.ocrPending) {
                     stroke.ocrPending = true;
                     strokesToRemove.push(stroke);
@@ -1115,10 +1369,22 @@ feather.replace();
             }
             if (strokesToRemove.length === 0) return;
 
-            resultsPanel.classList.add('active');
-            outputDiv.innerHTML = '<span style="color: var(--text-muted); font-style: italic;">Processing with AI...</span>';
+            strokesToRemove.reverse();
+            const expectedMeta = strokesToRemove.map(s => ({ id: s.id, fp: strokeFingerprint(s) }));
+            const clearPending = () => {
+                const target = pages.find(p => p.id === pageId);
+                if (!target) return;
+                const ids = new Set(expectedMeta.map(m => m.id));
+                for (const item of target.items) {
+                    if (ids.has(item.id)) delete item.ocrPending;
+                }
+            };
 
-            // 3. Normalize bounding box for Vision Transformer input
+            const reqId = ++latestOcrRequestId;
+            clearTimeout(resultsHideTimer);
+            resultsPanel.classList.add('active');
+            showOcrStatus('Processing with AI...');
+
             const TARGET_HEIGHT = 120;
             let scaleFactor = 1.0;
 
@@ -1176,86 +1442,90 @@ feather.replace();
                 });
                 const data = await response.json();
 
+                const targetPage = pages.find(p => p.id === pageId);
+                if (!targetPage || !strokesStillUnchanged(targetPage, expectedMeta)) {
+                    clearPending();
+                    hideResultsPanel(0, reqId);
+                    return;
+                }
+
                 if (!response.ok || data.error || data.detail) {
+                    clearPending();
                     const errMsg = data.error || data.detail || `HTTP ${response.status}`;
-                    strokesToRemove.forEach(s => { s.ocrPending = false; });
-                    outputDiv.innerHTML = `<span style="color: #e03131;">Error: ${errMsg}</span>`;
+                    showOcrStatus(`Error: ${errMsg}`, true);
                 } else {
-                    const meta = [];
-                    if (data.routed_to_llm) meta.push('LLM');
-                    else if (data.engine) meta.push(data.engine);
-                    if (data.cached) meta.push('cached');
-                    if (data.latency_ms !== undefined) meta.push(`${data.latency_ms}ms`);
+                    const recognized = (data.text || '').trim();
 
-                    const badge = meta.length
-                        ? `<div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">${meta.join(' · ')}</div>`
-                        : '';
-
-                    outputDiv.innerHTML = `<strong style="color: var(--text-main);">${data.text}</strong>${badge}`;
-                    lastRecognizedText = data.text;
-
-                    const removeSet = new Set(strokesToRemove);
-                    history = history.filter(item => !removeSet.has(item));
-
-                    if (isMathCluster && data.text) {
-                        await renderMathToCanvas(data.text, boxX, boxY, boxW, boxH);
+                    if (!recognized) {
+                        clearPending();
+                        showOcrStatus('Could not recognize handwriting — kept original ink.');
                     } else {
-                        history.push({
-                            type: 'ocr_text',
-                            text: data.text,
-                            color: currentColor,
-                            font: currentFont,
-                            box: { x: boxX, y: boxY, w: boxW, h: boxH }
-                        });
-                    }
+                        const meta = [];
+                        if (data.routed_to_llm) meta.push('LLM');
+                        else if (data.engine) meta.push(data.engine);
+                        if (data.cached) meta.push('cached');
+                        if (data.latency_ms !== undefined) meta.push(`${data.latency_ms}ms`);
 
-                    saveWorkspace();
-                    redrawCanvas();
+                        outputDiv.innerHTML = '';
+                        const strongEl = document.createElement('strong');
+                        strongEl.style.color = 'var(--text-main)';
+                        strongEl.textContent = recognized;
+                        outputDiv.appendChild(strongEl);
+                        if (meta.length) {
+                            const badgeEl = document.createElement('div');
+                            badgeEl.style.fontSize = '11px';
+                            badgeEl.style.color = 'var(--text-muted)';
+                            badgeEl.style.marginTop = '4px';
+                            badgeEl.textContent = meta.join(' · ');
+                            outputDiv.appendChild(badgeEl);
+                        }
+
+                        lastRecognizedText = recognized;
+
+                        const idSet = new Set(expectedMeta.map(m => m.id));
+                        const liveStrokes = targetPage.items.filter(item => idSet.has(item.id));
+                        const cleanInk = liveStrokes.map(s => {
+                            const copy = cloneItem(s);
+                            delete copy.ocrPending;
+                            return copy;
+                        });
+
+                        if (isMathCluster) {
+                            const rendered = await renderMathToCanvas(recognized, boxX, boxY, boxW, boxH, targetPage, liveStrokes, expectedMeta);
+                            if (!rendered) {
+                                clearPending();
+                                showOcrStatus('Could not render math — kept original ink.');
+                            }
+                        } else {
+                            const textItem = {
+                                type: 'ocr_text',
+                                text: recognized,
+                                color: currentColor,
+                                font: currentFont,
+                                box: { x: boxX, y: boxY, w: boxW, h: boxH },
+                                ink: cleanInk,
+                                showInk: false
+                            };
+                            commit(targetPage, liveStrokes, [textItem]);
+                        }
+                    }
                 }
             } catch (err) {
-                strokesToRemove.forEach(s => { s.ocrPending = false; });
-                outputDiv.innerHTML = `<span style="color: #e03131;">Server Error! Is FastAPI running on port 5000?</span>`;
+                clearPending();
+                showOcrStatus('Server Error! Is FastAPI running on port 5000?', true);
             }
 
-            setTimeout(() => { resultsPanel.classList.remove('active'); }, 5000);
+            hideResultsPanel(5000, reqId);
         }
 
-        document.getElementById('undoBtn').addEventListener('click', () => {
+        undoBtn.addEventListener('click', () => {
             if (isLocked) return;
-            if (history.length > 0) {
-                let action = history.pop();
-
-                if (action.type === 'erase_record') {
-                    action.targets.sort((a, b) => a.originalIndex - b.originalIndex).forEach(t => {
-                        history.splice(t.originalIndex, 0, t.item);
-                    });
-                }
-
-                redoStack.push(action);
-                undoBtn.disabled = history.length === 0;
-                redoBtn.disabled = false;
-                saveWorkspace();
-                redrawCanvas();
-            }
+            undo();
         });
 
-        document.getElementById('redoBtn').addEventListener('click', () => {
+        redoBtn.addEventListener('click', () => {
             if (isLocked) return;
-            if (redoStack.length > 0) {
-                let action = redoStack.pop();
-
-                if (action.type === 'erase_record') {
-                    action.targets.sort((a, b) => b.originalIndex - a.originalIndex).forEach(t => {
-                        history.splice(t.originalIndex, 1);
-                    });
-                }
-
-                history.push(action);
-                redoBtn.disabled = redoStack.length === 0;
-                undoBtn.disabled = false;
-                saveWorkspace();
-                redrawCanvas();
-            }
+            redo();
         });
 
         // --- AUTO-OCR TOGGLE ENGINE ---
@@ -1280,42 +1550,61 @@ feather.replace();
             feather.replace();
         });
 
-        // --- MATH LOCK TOGGLE ENGINE ---
-        let isMathModeActive = false;
+        // --- MATH MODE ENGINE (Separate Lock & M-Key Hold) ---
+        let mathLocked = false;
+        let mHeld = false;
+
+        function isMathModeOn() {
+            return mathLocked || mHeld;
+        }
+
+        function syncMathButtonUI() {
+            const btn = document.getElementById('mathLockBtn');
+            const active = isMathModeOn();
+            btn.classList.toggle('active', active);
+            btn.setAttribute(
+                'title',
+                mathLocked ? 'Math Mode: ON (Locked)' : (mHeld ? 'Math Mode: ON (Holding M)' : 'Math Mode: OFF')
+            );
+        }
 
         document.getElementById('mathLockBtn').addEventListener('click', () => {
             if (isLocked) return;
-            isMathModeActive = !isMathModeActive;
+            const wasOn = isMathModeOn();
+            mathLocked = !mathLocked;
+            syncMathButtonUI();
 
-            const btn = document.getElementById('mathLockBtn');
-            if (isMathModeActive) {
-                btn.classList.add('active');
-                btn.setAttribute('title', 'Math Mode: ON');
-
-                if (minX !== Infinity) {
-                    clearTimeout(autoRunTimer);
-                    processWord();
-                }
-            } else {
-                btn.classList.remove('active');
-                btn.setAttribute('title', 'Math Mode: OFF');
+            if (!wasOn && isMathModeOn() && minX !== Infinity) {
+                clearTimeout(autoRunTimer);
+                processWord();
             }
         });
 
-        // --- MATH MODIFIER KEY (M) ---
         window.addEventListener('keydown', (e) => {
-            if (e.target.tagName === 'INPUT' || e.target.isContentEditable) return;
+            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable || e.repeat) return;
 
             if (e.key.toLowerCase() === 'm' && !isLocked) {
-                isMathModeActive = true;
-                document.getElementById('canvas').style.cursor = 'crosshair';
+                const wasOn = isMathModeOn();
+                mHeld = true;
+                syncMathButtonUI();
+                if (!wasOn && minX !== Infinity) {
+                    clearTimeout(autoRunTimer);
+                    processWord();
+                }
             }
         });
 
         window.addEventListener('keyup', (e) => {
-            if (e.key.toLowerCase() === 'm') {
-                isMathModeActive = false;
-                document.getElementById('canvas').style.cursor = 'default';
+            if (e.key.toLowerCase() === 'm' && mHeld) {
+                mHeld = false;
+                syncMathButtonUI();
+            }
+        });
+
+        window.addEventListener('blur', () => {
+            if (mHeld) {
+                mHeld = false;
+                syncMathButtonUI();
             }
         });
 
@@ -1354,61 +1643,122 @@ feather.replace();
             });
         });
 
-        // --- EXPORT TO SEARCHABLE PDF ---
+        // --- EXPORT ALL PAGES TO SEARCHABLE PDF ---
         document.getElementById('shareBtn').addEventListener('click', () => {
             const { jsPDF } = window.jspdf;
+            const PAD = 60;
+            const MAX_DIM = 3000;
+            let pdf = null;
 
-            const pdf = new jsPDF({
-                orientation: canvas.width > canvas.height ? 'landscape' : 'portrait',
-                unit: 'px',
-                format: [canvas.width, canvas.height]
-            });
+            pages.forEach((page, pageIndex) => {
+                const items = page.items || [];
+                let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity;
 
-            pdf.setFillColor(isDarkMode ? '#121212' : '#fdfdff');
-            pdf.rect(0, 0, canvas.width, canvas.height, 'F');
-            pdf.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, canvas.width, canvas.height);
+                for (const item of items) {
+                    const b = getActionBounds(item);
+                    if (!b) continue;
+                    if (b.x < pMinX) pMinX = b.x;
+                    if (b.y < pMinY) pMinY = b.y;
+                    if (b.x + b.w > pMaxX) pMaxX = b.x + b.w;
+                    if (b.y + b.h > pMaxY) pMaxY = b.y + b.h;
+                }
 
-            history.forEach(action => {
-                if (action.type === 'text') {
-                    const screenX = (action.x * cameraZoom) + cameraOffset.x;
-                    const screenY = (action.y * cameraZoom) + cameraOffset.y;
-                    pdf.setFontSize(action.size * cameraZoom);
+                let originX, originY, worldW, worldH;
+                if (pMinX === Infinity) {
+                    originX = 0; originY = 0; worldW = 1200; worldH = 800;
+                } else {
+                    originX = pMinX - PAD;
+                    originY = pMinY - PAD;
+                    worldW = Math.max(800, (pMaxX - pMinX) + PAD * 2);
+                    worldH = Math.max(600, (pMaxY - pMinY) + PAD * 2);
+                }
 
-                    const lines = action.text.split('\n');
-                    const lineHeight = action.size * 1.2 * cameraZoom;
-                    lines.forEach((line, i) => {
-                        pdf.text(line, screenX, screenY + (i * lineHeight) + (action.size * cameraZoom * 0.8), { renderingMode: "invisible" });
-                    });
-                } else if (action.type === 'ocr_text') {
-                    const screenX = (action.box.x * cameraZoom) + cameraOffset.x;
-                    const screenY = (action.box.y * cameraZoom) + cameraOffset.y;
-                    const fontSize = Math.max(16, action.box.h * 0.65) * cameraZoom;
+                const scale = Math.min(1, MAX_DIM / Math.max(worldW, worldH));
+                const pdfW = Math.round(worldW * scale);
+                const pdfH = Math.round(worldH * scale);
+                const orientation = pdfW >= pdfH ? 'landscape' : 'portrait';
 
-                    pdf.setFontSize(fontSize);
-                    pdf.text(action.text, screenX + 10, screenY + (action.box.h * cameraZoom / 2) + (fontSize * 0.3), { renderingMode: "invisible" });
+                const offCanvas = document.createElement('canvas');
+                offCanvas.width = pdfW;
+                offCanvas.height = pdfH;
+                const offCtx = offCanvas.getContext('2d');
+
+                offCtx.fillStyle = isDarkMode ? '#121212' : '#fdfdff';
+                offCtx.fillRect(0, 0, pdfW, pdfH);
+
+                offCtx.save();
+                offCtx.scale(scale, scale);
+                offCtx.translate(-originX, -originY);
+                for (const item of items) {
+                    drawItem(offCtx, item, isDarkMode);
+                }
+                offCtx.restore();
+
+                if (pageIndex === 0) {
+                    pdf = new jsPDF({ orientation, unit: 'px', format: [pdfW, pdfH], hotfixes: ['px_scaling'] });
+                } else {
+                    pdf.addPage([pdfW, pdfH], orientation);
+                }
+
+                pdf.addImage(offCanvas.toDataURL('image/png'), 'PNG', 0, 0, pdfW, pdfH);
+
+                // Invisible searchable text in the exact same coordinate space
+                for (const action of items) {
+                    if (action.type === 'text') {
+                        const tx = (action.x - originX) * scale;
+                        const ty = (action.y - originY) * scale;
+                        const fontSize = action.size * scale;
+                        pdf.setFontSize(fontSize);
+
+                        const lines = action.text.split('\n');
+                        const lineHeight = fontSize * 1.2;
+                        lines.forEach((line, i) => {
+                            pdf.text(line, tx, ty + (i * lineHeight) + (fontSize * 0.85), { renderingMode: 'invisible' });
+                        });
+                    } else if (action.type === 'ocr_text' && action.text) {
+                        const tx = (action.box.x + 10 - originX) * scale;
+                        const ty = (action.box.y + action.box.h / 2 - originY) * scale;
+                        const fontSize = Math.max(14, action.box.h * 0.5) * scale;
+                        pdf.setFontSize(fontSize);
+                        pdf.text(action.text, tx, ty + (fontSize * 0.35), { renderingMode: 'invisible' });
+                    } else if (action.type === 'image' && action.latex) {
+                        const tx = (action.x - originX) * scale;
+                        const ty = (action.y + action.h / 2 - originY) * scale;
+                        pdf.setFontSize(Math.max(12, 20 * scale));
+                        pdf.text(action.latex, tx, ty, { renderingMode: 'invisible' });
+                    }
                 }
             });
 
-            pdf.save(`Lecture-Notes-${Date.now()}.pdf`);
+            if (pdf) {
+                pdf.save(`Lecture-Notes-${Date.now()}.pdf`);
+            }
         });
 
-        // --- AUTO-SAVE ENGINE (IndexedDB + Spatial Index Sync) ---
-        function saveWorkspace() {
-            rebuildSpatialIndex();
+        // --- AUTO-SAVE ENGINE (IndexedDB) ---
+        function serializeItemForStorage(item) {
+            const { img, ocrPending, ...rest } = item;
+            if (Array.isArray(rest.ink)) {
+                rest.ink = rest.ink.map(({ ocrPending: _p, ...s }) => s);
+            }
+            return item.type === 'image' ? { ...rest, img: null } : rest;
+        }
 
-            if (currentPageId) {
-                const activePage = pages.find(p => p.id === currentPageId);
-                if (activePage) {
-                    activePage.history = [...history];
-                    activePage.bgMode = bgMode;
-                    activePage.cameraOffset = { ...cameraOffset };
-                    activePage.cameraZoom = cameraZoom;
-                }
+        function saveWorkspace() {
+            const activePage = getActivePage();
+            if (activePage) {
+                activePage.bgMode = bgMode;
+                activePage.cameraOffset = { ...cameraOffset };
+                activePage.cameraZoom = cameraZoom;
             }
 
             const pagesToSave = pages.map(page => ({
-                ...page,
-                history: page.history.map(item => item.type === 'image' ? { ...item, img: null } : item)
+                id: page.id,
+                title: page.title,
+                bgMode: page.bgMode,
+                cameraOffset: page.cameraOffset,
+                cameraZoom: page.cameraZoom,
+                items: page.items.map(serializeItemForStorage)
             }));
 
             EasyWriteStorage.saveDebounced({
@@ -1426,29 +1776,62 @@ feather.replace();
             }
 
             if (saved && Array.isArray(saved.pages) && saved.pages.length > 0) {
-                pages = saved.pages;
-                pages.forEach(page => {
-                    page.history.forEach(item => {
-                        if (item.type === 'image' && item.src) {
+                pages = saved.pages.map(page => {
+                    const rawItems = Array.isArray(page.items)
+                        ? page.items
+                        : (page.history || []).filter(item => item && item.type !== 'erase_record');
+
+                    let maxOrder = -1;
+                    const items = rawItems.map((item, idx) => {
+                        const { ocrPending, ...clean } = item;
+                        if (Array.isArray(clean.ink)) {
+                            clean.ink = clean.ink.map(({ ocrPending: _p, ...s }) => s);
+                        }
+                        const id = clean.id || generateId();
+                        const order = typeof clean.order === 'number' ? clean.order : idx;
+                        if (order > maxOrder) maxOrder = order;
+                        const hydrated = { ...clean, id, order };
+                        if (hydrated.type === 'image' && hydrated.src) {
                             const img = new Image();
                             img.onload = () => redrawCanvas();
-                            img.src = item.src;
-                            item.img = img;
+                            img.src = hydrated.src;
+                            hydrated.img = img;
                         }
+                        return hydrated;
                     });
+
+                    return {
+                        id: page.id || generateId(),
+                        title: page.title || 'Untitled',
+                        bgMode: page.bgMode || 'ruled',
+                        cameraOffset: page.cameraOffset || { x: 0, y: 0 },
+                        cameraZoom: page.cameraZoom || 1,
+                        items,
+                        undoStack: [],
+                        redoStack: [],
+                        nextOrder: maxOrder + 1
+                    };
                 });
 
                 currentPageId = saved.currentPageId || pages[0].id;
-                const activePage = pages.find(p => p.id === currentPageId);
-                if (activePage) {
-                    history = [...activePage.history];
-                    bgMode = activePage.bgMode || 'ruled';
-                    cameraOffset = activePage.cameraOffset || { x: 0, y: 0 };
-                    cameraZoom = activePage.cameraZoom || 1;
-                }
+                const activePage = getActivePage() || pages[0];
+                currentPageId = activePage.id;
+                bgMode = activePage.bgMode;
+                cameraOffset = { ...activePage.cameraOffset };
+                cameraZoom = activePage.cameraZoom;
             } else {
                 const initialId = generateId();
-                pages = [{ id: initialId, title: 'Lecture 1', history: [], bgMode: 'ruled', cameraOffset: { x: 0, y: 0 }, cameraZoom: 1 }];
+                pages = [{
+                    id: initialId,
+                    title: 'Lecture 1',
+                    items: [],
+                    undoStack: [],
+                    redoStack: [],
+                    nextOrder: 0,
+                    bgMode: 'ruled',
+                    cameraOffset: { x: 0, y: 0 },
+                    cameraZoom: 1
+                }];
                 currentPageId = initialId;
             }
 
@@ -1458,6 +1841,7 @@ feather.replace();
             if (bgMode === 'none') btn.innerHTML = '<i data-feather="square"></i>';
             feather.replace();
 
+            syncUndoRedoButtons();
             rebuildSpatialIndex();
             renderSidebar();
             redrawCanvas();
@@ -1580,41 +1964,19 @@ feather.replace();
         });
 
         window.addEventListener('keydown', (e) => {
-            if (e.target.tagName === 'DIV' && e.target.contentEditable === "true") return;
+            if (e.target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
 
             if ((e.key === 'Delete' || e.key === 'Backspace') && activeSelection) {
                 if (isLocked) return;
                 e.preventDefault();
 
-                let erasedTargets = [];
+                const toRemove = activeSelection.type === 'group'
+                    ? [...activeSelection.items]
+                    : [activeSelection];
 
-                if (activeSelection.type === 'group') {
-                    for (let i = history.length - 1; i >= 0; i--) {
-                        if (activeSelection.items.includes(history[i])) {
-                            let removedItem = history.splice(i, 1)[0];
-                            erasedTargets.push({ item: removedItem, originalIndex: i });
-                        }
-                    }
-                } else {
-                    const index = history.indexOf(activeSelection);
-                    if (index > -1) {
-                        let removedItem = history.splice(index, 1)[0];
-                        erasedTargets.push({ item: removedItem, originalIndex: index });
-                    }
-                }
-
-                if (erasedTargets.length > 0) {
-                    history.push({ type: 'erase_record', targets: erasedTargets });
-                    redoStack = [];
-                    document.getElementById('undoBtn').disabled = false;
-                    document.getElementById('redoBtn').disabled = true;
-
-                    activeSelection = null;
-                    canvas.style.cursor = 'default';
-
-                    saveWorkspace();
-                    redrawCanvas();
-                }
+                activeSelection = null;
+                canvas.style.cursor = 'default';
+                commit(getActivePage(), toRemove, []);
                 return;
             }
 
@@ -1628,8 +1990,8 @@ feather.replace();
             }
 
             if (e.ctrlKey || e.metaKey) {
-                if (e.key === 'z') { e.preventDefault(); document.getElementById('undoBtn').click(); }
-                if (e.key === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z')) { e.preventDefault(); document.getElementById('redoBtn').click(); }
+                if (e.key === 'z') { e.preventDefault(); undoBtn.click(); }
+                if (e.key === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z')) { e.preventDefault(); redoBtn.click(); }
             } else {
                 if (isLocked) return;
                 if (e.key.toLowerCase() === 'v') setTool('select');
@@ -1661,10 +2023,8 @@ feather.replace();
             else if (bgMode === 'ruled') bgMode = 'none';
             else bgMode = 'grid';
 
-            if (currentPageId) {
-                const activePage = pages.find(p => p.id === currentPageId);
-                if (activePage) activePage.bgMode = bgMode;
-            }
+            const activePage = getActivePage();
+            if (activePage) activePage.bgMode = bgMode;
 
             const btn = document.getElementById('bgToggleBtn');
             if (bgMode === 'grid') btn.innerHTML = '<i data-feather="grid"></i>';
@@ -1677,13 +2037,20 @@ feather.replace();
         });
 
         window.benchmarkCanvas = function (count = 10000) {
-            const backup = [...history];
-            history = [];
+            const page = getActivePage();
+            if (!page) return;
+            const backup = [...page.items];
+            page.items = [];
             for (let i = 0; i < count; i++) {
                 const x = (Math.random() - 0.5) * 20000;
                 const y = (Math.random() - 0.5) * 20000;
-                history.push({
-                    type: 'stroke', tool: 'pen', color: '#1e1e1e', width: 3,
+                page.items.push({
+                    id: `bench-${i}`,
+                    order: i,
+                    type: 'stroke',
+                    tool: 'pen',
+                    color: '#1e1e1e',
+                    width: 3,
                     points: [{ x, y, p: 0.5 }, { x: x + 20, y: y + 10, p: 0.5 }, { x: x + 40, y: y - 5, p: 0.5 }]
                 });
             }
@@ -1699,7 +2066,7 @@ feather.replace();
             const avgMs = elapsed / frames;
             console.log(`[Quadtree Benchmark] ${count} strokes | ${avgMs.toFixed(2)} ms/frame (~${Math.min(60, 1000 / avgMs).toFixed(1)} FPS)`);
 
-            history = backup;
+            page.items = backup;
             rebuildSpatialIndex();
             redrawCanvas();
         };

@@ -4,26 +4,46 @@ import asyncio
 import base64
 import hashlib
 import io
+import logging
 import math
 import os
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
 
 import torch
 from autocorrect import Speller
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from optimum.onnxruntime import ORTModelForVision2Seq
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 
 load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("easywrite")
+
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "5000"))
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get(
+        "ALLOWED_ORIGINS",
+        f"http://127.0.0.1:{PORT},http://localhost:{PORT}",
+    ).split(",")
+    if o.strip()
+]
 
 MODEL_ID = "microsoft/trocr-base-handwritten"
 ONNX_INT8_DIR = Path("models/trocr_onnx_int8")
@@ -31,18 +51,40 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 CONFIDENCE_THRESHOLD = float(os.environ.get("OCR_CONFIDENCE_THRESHOLD", "0.40"))
 CACHE_MAX_SIZE = 512
 
+RATE_LIMIT_MAX = int(os.environ.get("RATE_LIMIT_MAX", "30"))
+RATE_LIMIT_WINDOW_SEC = int(os.environ.get("RATE_LIMIT_WINDOW_SEC", "60"))
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
 app = FastAPI(title="Easy-Write OCR Engine", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 
 class ImageRequest(BaseModel):
-    image: str
-    context: str | None = None
+    image: str = Field(..., max_length=2_000_000)
+    context: str | None = Field(default=None, max_length=200)
+
+
+def rate_limit(request: Request) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    bucket = _rate_buckets[client_ip]
+    cutoff = now - RATE_LIMIT_WINDOW_SEC
+
+    while bucket and bucket[0] < cutoff:
+        bucket.popleft()
+
+    if len(bucket) >= RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please wait a moment and try again.",
+        )
+    bucket.append(now)
 
 
 class LRUCache:
@@ -95,14 +137,14 @@ TEXT_FALLBACK_CONFIG = types.GenerateContentConfig(
 
 def load_ocr_engine():
     if os.environ.get("SKIP_MODEL_LOAD") == "1":
-            return None, None, "mock"
+        return None, None, "mock"
     has_onnx_files = (
         (ONNX_INT8_DIR / "encoder_model.onnx").exists()
         and (ONNX_INT8_DIR / "decoder_model.onnx").exists()
         and (ONNX_INT8_DIR / "decoder_with_past_model.onnx").exists()
     )
     if has_onnx_files:
-        print(f"Loading quantized ONNX TrOCR from {ONNX_INT8_DIR}...")
+        logger.info("Loading quantized ONNX TrOCR from %s...", ONNX_INT8_DIR)
         proc = TrOCRProcessor.from_pretrained(ONNX_INT8_DIR)
         ort_mod = ORTModelForVision2Seq.from_pretrained(
             ONNX_INT8_DIR,
@@ -113,7 +155,7 @@ def load_ocr_engine():
         )
         return proc, ort_mod, "onnx-int8"
 
-    print(f"ONNX INT8 files not found; falling back to PyTorch FP32 ({MODEL_ID})...")
+    logger.info("ONNX INT8 files not found; falling back to PyTorch FP32 (%s)...", MODEL_ID)
     proc = TrOCRProcessor.from_pretrained(MODEL_ID)
     pt_mod = VisionEncoderDecoderModel.from_pretrained(MODEL_ID).eval()
     return proc, pt_mod, "pytorch-fp32"
@@ -159,7 +201,7 @@ def run_trocr_with_confidence(image: Image.Image) -> tuple[str, float]:
             sequences = outputs.sequences
             scores = getattr(outputs, "scores", None)
         except Exception as e:
-            print(f"[OCR WARN] output_scores unsupported on {BACKEND_ENGINE}: {e}")
+            logger.warning("output_scores unsupported on %s: %s", BACKEND_ENGINE, e)
             sequences = ocr_model.generate(pixel_values, max_new_tokens=32)
             scores = None
 
@@ -174,7 +216,7 @@ def run_trocr_with_confidence(image: Image.Image) -> tuple[str, float]:
     else:
         confidence = 1.0
 
-    print(f"[TrOCR] raw='{raw_text}' | conf={confidence:.4f} | has_scores={bool(scores)}")
+    logger.info("[TrOCR] raw='%s' | conf=%.4f | has_scores=%s", raw_text, confidence, bool(scores))
     return raw_text, round(confidence, 4)
 
 
@@ -187,7 +229,7 @@ def run_gemini_text_fallback(image: Image.Image, raw_guess: str, context: str | 
         contents=[image, prompt],
         config=TEXT_FALLBACK_CONFIG,
     )
-    return response.text.strip()
+    return (response.text or "").strip()
 
 
 def run_gemini_math(image: Image.Image) -> str:
@@ -196,7 +238,7 @@ def run_gemini_math(image: Image.Image) -> str:
         contents=image,
         config=MATH_CONFIG,
     )
-    return response.text.strip()
+    return (response.text or "").strip()
 
 
 @app.get("/health")
@@ -225,15 +267,16 @@ async def get_metrics():
     }
 
 
-@app.post("/recognize-text")
+@app.post("/recognize-text", dependencies=[Depends(rate_limit)])
 async def recognize_text(req: ImageRequest):
     t0 = time.perf_counter()
     metrics["text_requests"] += 1
 
     try:
         image, digest = decode_image(req.image)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image payload: {e}")
+    except Exception:
+        logger.warning("Rejected invalid image payload on /recognize-text", exc_info=True)
+        raise HTTPException(status_code=400, detail="Invalid image payload.")
 
     cache_key = f"text:{digest}"
     cached = cache.get(cache_key)
@@ -244,16 +287,20 @@ async def recognize_text(req: ImageRequest):
 
     try:
         raw_text, confidence = await asyncio.to_thread(run_trocr_with_confidence, image)
+        final_text = postprocess_text(raw_text)
         routed_to_llm = False
 
         if confidence < CONFIDENCE_THRESHOLD and gemini_client is not None:
-            final_text = await asyncio.to_thread(
-                run_gemini_text_fallback, image, raw_text, req.context
-            )
-            routed_to_llm = True
-            metrics["llm_fallbacks"] += 1
-        else:
-            final_text = postprocess_text(raw_text)
+            try:
+                llm_text = await asyncio.to_thread(
+                    run_gemini_text_fallback, image, raw_text, req.context
+                )
+                if llm_text:
+                    final_text = llm_text
+                    routed_to_llm = True
+                    metrics["llm_fallbacks"] += 1
+            except Exception:
+                logger.exception("Gemini text fallback failed; returning local TrOCR result.")
 
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         metrics["total_latency_ms"] += latency_ms
@@ -267,22 +314,26 @@ async def recognize_text(req: ImageRequest):
         }
         cache.set(cache_key, result)
         return {**result, "cached": False, "latency_ms": latency_ms}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unhandled error in /recognize-text")
+        raise HTTPException(status_code=500, detail="Text recognition failed. Please try again.")
 
 
-@app.post("/recognize-math")
+@app.post("/recognize-math", dependencies=[Depends(rate_limit)])
 async def recognize_math(req: ImageRequest):
     if gemini_client is None:
-        raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured")
+        raise HTTPException(status_code=503, detail="Math recognition service is unavailable.")
 
     t0 = time.perf_counter()
     metrics["math_requests"] += 1
 
     try:
         image, digest = decode_image(req.image)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image payload: {e}")
+    except Exception:
+        logger.warning("Rejected invalid image payload on /recognize-math", exc_info=True)
+        raise HTTPException(status_code=400, detail="Invalid image payload.")
 
     cache_key = f"math:{digest}"
     cached = cache.get(cache_key)
@@ -299,12 +350,34 @@ async def recognize_math(req: ImageRequest):
         result = {"text": latex, "routed_to_llm": True}
         cache.set(cache_key, result)
         return {**result, "cached": False, "latency_ms": latency_ms}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unhandled error in /recognize-math")
+        raise HTTPException(status_code=500, detail="Math recognition failed. Please try again.")
+
+
+# --- SERVE FRONTEND FROM SAME ORIGIN ---
+if Path("js").is_dir():
+    app.mount("/js", StaticFiles(directory="js"), name="js")
+
+
+@app.get("/")
+async def serve_index():
+    return FileResponse("index.html")
+
+
+@app.get("/styles.css")
+async def serve_css():
+    return FileResponse("styles.css")
+
+
+@app.get("/main.js")
+async def serve_js():
+    return FileResponse("main.js")
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    port = int(os.environ.get("PORT", 5000))
-    uvicorn.run("server:app", host="0.0.0.0", port=port)
+    uvicorn.run("server:app", host=HOST, port=PORT)
